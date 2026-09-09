@@ -23,6 +23,9 @@ orc "fix the flaky auth test"
 ## 2. Decisions already made (the "why" lives in project notes — treat these as fixed)
 
 1. **No up-front task classifier.** Routing = escalation ladder + verification. Classification guesses; verification knows. Ladder logs become routing data for v2.
+   *Clarified 2026-09-08:* this bans classifying the **prompt**. M3's review trigger (§9)
+   classifies the **diff**, after the fact. Reading what changed is evidence, not
+   prediction, so it is not the classifier this decision forbids.
 2. **The routing unit is `(model, effort)`, not model.** An effort bump on the same model is always the first escalation step.
 3. **Failure triage — the "lazy vs dumb" rule.** If the agent *skipped work* (never ran tests, few tool calls, bailed early, claimed success without evidence) → retry **same model, higher effort**. If it *genuinely iterated* (ran tests ≥2×, edited files) and still failed → **escalate to the next rung**.
 4. **The quota ledger is MVP core, not a v2 feature.** All four subscriptions are entry-tier; quota is the binding constraint.
@@ -112,12 +115,16 @@ class AgentAdapter(ABC):
 @dataclass
 class AgentRequest:
     prompt: str
-    mode: Literal["agent", "consult"]  # consult = single shot, tools off where CLI allows
+    mode: Literal["agent", "consult"]  # consult = no repository writes (see below)
     model: str
     effort: str
     cwd: Path
     timeout_s: int
     context_files: list[Path] | None = None  # consult mode only
+    # Vendor-neutral JSON Schema for structured output (M3). The adapter serializes it
+    # the way its CLI wants; callers never learn which. Root MUST be "object".
+    output_schema: dict | None = None
+    max_budget_usd: float | None = None  # paid pools only (§10); passed where supported
 
 
 @dataclass
@@ -129,6 +136,10 @@ class AgentResult:
     tool_call_count: int | None  # for triage heuristics, if derivable
     ran_commands: list[str]  # for triage heuristics, if derivable
     quota: QuotaObservation | None  # utilization observed during this run
+    # Which consult guarantee was actually obtained, so the report never overstates it.
+    # None in agent mode. See the consult rule below.
+    consult_tier: Literal["tools-off", "read-only"] | None = None
+    structured: dict | None = None  # parsed structured output, where the CLI returns one
 
 
 @dataclass
@@ -149,7 +160,26 @@ Rules for every adapter:
 
 - **Discovery first.** The first implementation task per adapter is to run `<cli> --help` and read current official docs. Do not trust flag names from this spec — they drift. Known starting points only: `claude -p/--print` with JSON output, `--model`, `--effort`; `codex exec` for non-interactive runs; `agy -p/--print` with `--model`, `--effort` and `--output-format` (headless confirmed 2026-09-07, flags still to be re-verified against `agy --help`); Copilot CLI (capabilities unknown, treat as a spike).
 - Detect rate-limit/quota errors from exit codes + stderr patterns and return `rate_limited` so the ledger can mark the pool exhausted. Collect the real error strings during the discovery spike; keep the patterns in config.
-- `consult` mode: one completion, no agentic tool loop. If a CLI cannot disable tools, constrain via prompt + lowest-permission flags, and cap `timeout_s` low.
+- `consult` mode guarantees **no repository mutation**, not "no tool loop".
+  *Revised 2026-09-08 — the original wording assumed every CLI could disable tools; only
+  claude can.* Two tiers, both verified against the installed CLIs; the adapter sets
+  `AgentResult.consult_tier` to the one it obtained and the report prints it, so orc never
+  claims a stronger guarantee than it got:
+  - `tools-off` — a true single completion. `claude --tools ""`.
+  - `read-only` — writes blocked, a tool loop still runs. `codex -s read-only`
+    (**without** `--approve-for-me`); `agy --sandbox`.
+  Defining consult as "no tool loop" is structurally impossible: only claude qualifies, and
+  §9 requires reviewer vendor ≠ author vendor, so a claude-authored run would have no
+  eligible reviewer. Cap `timeout_s` low on the `read-only` tier.
+- **Structured output is native, not prompted.** `AgentRequest.output_schema` is delivered
+  as `claude --json-schema <string>`, `codex --output-schema <file>`, `agy --json-schema
+  <string|path>`. All three reject a schema whose root is not `"object"` — they implement
+  structured output as a forced tool call. Read the payload from `structured_output`
+  (claude, agy) before falling back to parsing `text` (codex).
+- **Mutually exclusive flags are a live-test obligation.** `codex`'s `-s` cannot be combined
+  with `--approve-for-me`; the agent path uses the latter and the consult path must use the
+  former alone. This class of defect fails at argv-parse time for zero tokens, so it is
+  caught by the `live` test below, never by a hand-written argv assertion.
 - Missing/unauthenticated CLI → `available() == False`; router skips the lane and warns once per run. Never crash because a vendor is absent.
 - Diffs come from `gitops` (git itself), never parsed from agent output. Diff against the
   base commit recorded at branch creation, so committed and staged work is not missed.
@@ -177,7 +207,12 @@ candidates = ["codex:terra@high", "claude:sonnet-5@high"]
 candidates = ["claude:opus-5@high", "codex:sol@high"]
 
 [lanes.consultant]
-candidates = ["claude:opus-5@xhigh", "codex:sol@ultra", "fable_paid:fable-5@high"]
+candidates = ["claude:opus-5@xhigh", "codex:sol@ultra", "claude:fable@high"]
+
+# A pool is resolved per (vendor, model), not per vendor: one adapter can serve two pools.
+# Model names stay in config, never in Python (§2.8).
+[model_pools]
+"claude:fable" = "fable_paid"
 
 [ladder]
 order = ["standard", "quality"]     # M1–M2 default path
@@ -186,7 +221,10 @@ attempts_per_rung = 2
 max_total_attempts = 4
 ```
 
-- Default start rung: `standard`. Overrides: `--lane volume|standard|quality`, `--agent vendor:model`, `--effort <level>`, `--no-review`, `--use-reserve`.
+- Default start rung: `standard`. Overrides: `--lane volume|standard|quality`, `--agent vendor:model`, `--effort <level>`, `--review`/`--no-review`, `--use-reserve`, `--yes-paid`.
+- **Pool resolution is per `(vendor, model)`.** `[model_pools]` is consulted first, then the
+  existing vendor→pool fallback. Without this one adapter cannot meter two pools, which
+  `fable_paid` on the claude CLI and `antigravity_claude` on `agy` both require.
 - Within a lane, pick the first candidate whose pool is eligible (ledger) and whose adapter is available.
   Quota decides **eligibility only, never preference** — candidate order stays as configured, so ladder
   logs remain clean routing data for v2.
@@ -258,15 +296,65 @@ Order of truth for commands:
 
 ## 9. Review protocol (M3)
 
-- **Reviewer selection:** first candidate in `lanes.standard`+`lanes.quality` whose vendor ≠ author vendor and whose pool has quota. A Copilot premium request (Sonnet @1x) is a legitimate budget reviewer.
-- **Reviewer input:** task statement, final diff, verification results, target-repo `AGENTS.md` excerpt. **Never** the author transcript — fresh eyes are the point.
-- **Output schema (force JSON, one reformat retry on parse failure):**
+*Revised 2026-09-08 (rationale and probe evidence:
+`docs/superpowers/specs/2026-09-08-m3-design.md`).* Three parts of this section predated
+what M2 built or what the CLIs actually do: the reserve did not exist, the output schema is
+rejected by every vendor, and "never the author transcript" was unenforced.
+
+- **Two gates, both closed by default.** Review is opt-in — `[review] enabled = false`,
+  `--review` per run, `--no-review` to force off. When enabled, review runs only when the
+  **diff** (never the prompt, §2.1) earns it: a changed path matches `[review]
+  trigger_paths`, verification was `partial`, or **total** deleted lines across the diff
+  reach `trigger_deleted_lines`. Otherwise `review: skipped (low blast radius)`.
+  This is `FLEET.md` rule 4: `trigger_paths` is its "always review what can destroy data,
+  migrate a schema, change a published contract", and a fully green verification is its
+  "skip where an automated check is the better reviewer". Flip `enabled` to `true` once M3
+  has completed a green review-and-fix cycle on `examples/sample-python` and on one real
+  target repo.
+- **Reviewer selection:** first candidate in `lanes.standard`+`lanes.quality` whose vendor ≠
+  the **last attempt's** vendor (the one that produced the reviewed diff)
+  **and whose pool passes `ledger.eligibility()`** (§7). A review is a spend
+  like any other. No eligible candidate → `review: skipped (no eligible reviewer)`,
+  report-only; the run keeps its verified status. Being unable to review never fails a run.
+  A Copilot premium request (Sonnet @1x) is a legitimate budget reviewer.
+- **Reviewer input:** task statement, final diff, verification results, target-repo
+  `AGENTS.md` excerpt. **Never** the author transcript — fresh eyes are the point.
+  Enforced by construction, not by instruction: `contextpack.py` materializes exactly that
+  list into a scratch directory **outside** the target and the reviewer runs there in
+  `consult` mode, so `.orc/runs/<id>/` is absent rather than merely forbidden. A reviewer
+  running in the repo can and does read the transcript — codex crawls the tree unprompted.
+  `codex` needs `--skip-git-repo-check` for the pack directory; this is the only place orc
+  passes it. Pack and reviewer transcript are copied to `.orc/runs/<id>/review/` after.
+- **Output schema.** The root must be an object: all three CLIs reject an array-rooted
+  schema, because structured output is implemented as a forced tool call.
 
 ```json
-[{"severity": "P0|P1|P2|P3", "file": "...", "line": 0, "issue": "...", "why": "...", "suggestion": "..."}]
+{"type": "object", "required": ["findings"], "additionalProperties": false,
+ "properties": {"findings": {"type": "array", "items": {
+   "type": "object", "additionalProperties": false,
+   "required": ["severity", "file", "line", "issue", "why", "suggestion"],
+   "properties": {"severity": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+                  "file": {"type": "string"}, "line": {"type": "integer"},
+                  "issue": {"type": "string"}, "why": {"type": "string"},
+                  "suggestion": {"type": "string"}}}}}}
 ```
 
-- **Policy:** P0/P1 → one fix cycle by the standard lane (author model permitted) with findings + diff, then re-verify. P2/P3 → report only. Fixer disputes a P0/P1 → single consultant adjudication call (default `claude:opus-5@xhigh`) with both positions; verdict is final. One fix cycle max in MVP.
+  Parse order: `AgentResult.structured` (claude, agy) → `json.loads(text)` (codex, and
+  claude's `result` string) → one reformat retry → degrade to report-only. Native
+  enforcement makes the retry a fallback rather than the primary path.
+- **Policy:** P0/P1 → one fix cycle by the standard lane (author model permitted) with
+  findings + diff, then re-verify. P2/P3 → report only. The fixer is schema-forced too —
+  `{"fixed": [...], "disputed": [{"id": 0, "rebuttal": "..."}]}`, which composes with write
+  permission — and findings are indexed so a dispute names one. `assert_tests_unchanged`
+  (§10) applies to the fix cycle as to any attempt.
+- **Regression.** A fix that breaks a previously green run is **not reverted**: save the
+  pre-fix diff to `.orc/runs/<id>/pre-fix.diff`, leave the tree as the fixer made it, report
+  both states, outcome not-verified. The human is one `git apply -R` away and has both.
+- **Adjudication.** A disputed P0/P1 → single consultant call (default
+  `claude:opus-5@xhigh`) with both positions, in an isolated pack, subject to the same
+  eligibility check; no eligible consultant reports the dispute unadjudicated. Verdict is
+  final and an upheld finding is reported unfixed. One review, one fix cycle, one
+  adjudication — these caps are what stop review becoming the expensive part of a run.
 
 ---
 
@@ -281,7 +369,18 @@ Order of truth for commands:
   `git ls-files`, never a filesystem walk.
 - Destructive-pattern denylist (e.g. `rm -rf` outside repo, `DROP TABLE`, schema migrations) → block unless `--allow-destructive`.
 - Every run persists prompts, transcripts, diffs, and verification output under `.orc/runs/<id>/`.
-- `fable_paid` runs require interactive confirmation showing an estimated cost; `--yes-paid` for scripted use.
+- Any pool marked `paid = true` requires interactive confirmation showing an estimated cost
+  before the run; `--yes-paid` for scripted use. *Amended 2026-09-08:* **no TTY and no
+  `--yes-paid` refuses rather than hanging** — an unattended run may not block on a prompt,
+  the same principle as §7's reserve rule. `[pools.*] max_budget_usd` is passed to the
+  adapter as an enforceable ceiling (`claude --max-budget-usd`) on top of the confirmation.
+  `total_cost_usd` reported by a CLI is a **notional API-equivalent figure, not a bill** — a
+  subscription-billed haiku run reports a non-zero cost. Log it as `est_cost_usd`, labelled
+  estimated; never treat it as evidence of spend.
+- A `consult` run creates no branch and does not require a clean tree, but still requires a
+  git repository and still obeys the destructive-pattern denylist. It **asserts** that no
+  files changed, comparing the working tree before and after — two of the three vendors keep
+  a tool loop in consult mode, so the guarantee is checked rather than trusted.
 
 ---
 
@@ -303,9 +402,19 @@ task a3f  branch orc/fix-auth-a3f
 → verify: pytest                    2 failed
 → triage: lazy (tests never run) → terra@xhigh
 → verify: pytest                    34 passed · ruff ok
-→ review: claude sonnet-5@high      1×P1 2×P3
+→ review: claude sonnet-5@high      1×P1 2×P3   (trigger: **/migrations/**)
 → fix P1: terra@high → verify ok
 ✓ 3 files changed (+118 −22) · est. usage: codex 3 runs, claude 1 run
+```
+
+The negatives are reported as plainly as the successes, because they are the point of
+having them:
+
+```
+→ review: skipped (low blast radius)
+→ review: skipped (no eligible reviewer — codex reserve, antigravity unavailable)
+→ review: unparseable findings after one reformat retry; report-only
+→ review fix regressed verification; pre-fix diff at .orc/runs/a3f/pre-fix.diff
 ```
 
 ---
@@ -344,11 +453,28 @@ cleanest quota probe of the three, which exercises `QuotaObservation` against re
 - [x] `orc` runs against a target repository outside its own directory tree.
 
 ### M3 — cross-vendor review + consult mode
+*Scope revised 2026-09-08 (rationale: `docs/superpowers/specs/2026-09-08-m3-design.md`).*
+`review.py`, `contextpack.py`, `orc --consult`, `[review]`/`[model_pools]`/paid-pool config,
+and the §5 contract additions.
+
 **Acceptance:**
-- [ ] Review JSON parsed robustly (bad JSON → one reformat retry, then degrade to report-only).
-- [ ] A P1 finding triggers exactly one fix cycle and a re-verify.
-- [ ] `orc --consult` returns a single-shot answer, decrements the ledger, changes no files.
-- [ ] Fable path is blocked without confirmation and prints an estimated cost when confirmed.
+- [ ] Review JSON parsed robustly: native schema first, bad JSON → one reformat retry, then
+      degrade to report-only. A unit test asserts the schema's root type is `"object"`.
+- [ ] Review is off by default and runs when `--review` is passed and the diff crosses a
+      `trigger_paths` glob; a green low-blast-radius diff is reported `review: skipped`.
+- [ ] The reviewer's working directory contains no `.orc/`, no author transcript, and is not
+      inside the target repo.
+- [ ] With every cross-vendor candidate past its reserve line, the run degrades to
+      report-only and still reports as verified.
+- [ ] A P1 finding triggers exactly one fix cycle and a re-verify; a fix that regresses
+      verification is reported with `pre-fix.diff` and is not reverted.
+- [ ] A disputed P1 triggers exactly one adjudication call whose verdict is final.
+- [ ] `orc --consult` returns a single-shot answer, decrements the ledger, and **asserts**
+      that no files changed; the reported consult tier matches the vendor's real guarantee.
+- [ ] Fable path is blocked without confirmation, prints an estimated cost when confirmed,
+      refuses rather than hanging with no TTY, and meters `fable_paid` rather than `claude`.
+- [ ] Opt-in `live` tests run the real argv for each new shape: per-vendor consult, fixer
+      with schema plus write permission, and a paid run with a budget ceiling.
 
 ### M4 — Copilot adapter, polish
 Discovery-first spike for the Copilot CLI (not installed as of 2026-09-07); wire the free lane;
@@ -363,8 +489,11 @@ Git worktrees & parallel subtasks · consensus mode · learned routing from logs
 
 One JSON line per task in `.orc/log.jsonl`:
 `{task_id, prompt_hash, start_lane, attempts: [{vendor, model, effort, triage, verify, wall_s}],
-reviewer, findings: {p0,p1,p2,p3}, outcome, wall_s, est_usage, quota: [{pool, window, used_fraction,
-source}]}` — no code contents, no prompts. The full prompt is already persisted per §10 under
+reviewer, review_trigger, findings: {p0,p1,p2,p3}, fix_cycle: {ran, verify, regressed},
+adjudication: {ran, verdict}, outcome, wall_s, est_usage, est_cost_usd, quota: [{pool, window,
+used_fraction, source}]}` — no code contents, no prompts. `reviewer` is null when review was
+disabled, untriggered, or had no eligible candidate, and `review_trigger` says which.
+The full prompt is already persisted per §10 under
 `.orc/runs/<id>/prompt-N.txt`, so `orc log` reads the run directory for human display and the JSONL
 carries only the hash. Recording observed utilization per attempt is what makes the reserve default
 calibratable from real data.
