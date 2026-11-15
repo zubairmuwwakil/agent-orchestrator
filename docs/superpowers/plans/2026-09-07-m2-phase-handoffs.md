@@ -7,7 +7,7 @@ breaks fixtures written earlier, so phases are not independent even though sessi
 Plan: [`2026-09-07-m2-multi-vendor-telemetry.md`](2026-09-07-m2-multi-vendor-telemetry.md)
 Design and evidence: [`../specs/2026-09-07-m2-design.md`](../specs/2026-09-07-m2-design.md)
 
-Routing follows [`FLEET.md`](../../../FLEET.md): route `(model, effort)`, bump effort on the
+Routing follows `FLEET.md`: route `(model, effort)`, bump effort on the
 same model before changing vendor, and spend the deepest pool that can do the job.
 
 ## How to use a phase

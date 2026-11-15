@@ -27,7 +27,7 @@
 
 ## Cross-Vendor Review Gates
 
-Per [`AGENTS.md`](../../../AGENTS.md), high-blast-radius tasks are reviewed by a vendor other than their author. The reviewer receives the task statement, `git diff`, and verification output — **never** the author's transcript.
+Per `AGENTS.md`, high-blast-radius tasks are reviewed by a vendor other than their author. The reviewer receives the task statement, `git diff`, and verification output — **never** the author's transcript.
 
 | Task | Blast radius | Reviewer |
 |---|---|---|
