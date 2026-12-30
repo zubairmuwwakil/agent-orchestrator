@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 
@@ -228,6 +229,40 @@ def git_diff_stat(target: Path, base: str) -> str:
             return ""
         stat = _git(target, "diff", "--stat", base, env=env)
     return stat.stdout.strip() if stat.returncode == 0 else ""
+
+
+@dataclass(frozen=True, slots=True)
+class FileChange:
+    """One file in a run's diff. A rename carries both its old and new path."""
+
+    paths: tuple[str, ...]
+    deleted: int
+
+
+def changed_files(target: Path, base: str) -> list[FileChange]:
+    """List the files a run changed since its base commit, with lines deleted from each."""
+    with _throwaway_index(target) as env:
+        staged = _intent_to_add_run_work(target, env)
+        if staged.returncode != 0:
+            raise SafetyError(staged.stderr.strip() or "could not stage new files for diff")
+        stat = _git(target, "diff", "--no-ext-diff", "--numstat", "-z", "-M", base, env=env)
+    if stat.returncode != 0:
+        raise SafetyError(stat.stderr.strip() or "could not list changed files")
+    return _parse_numstat(stat.stdout)
+
+
+def _parse_numstat(output: str) -> list[FileChange]:
+    """Parse `--numstat -z`. A rename leaves the path empty and puts both names after it."""
+    changes: list[FileChange] = []
+    fields = iter(output.split("\0"))
+    for entry in fields:
+        if not entry:
+            continue
+        _, deleted, path = entry.split("\t", 2)
+        paths = (path,) if path else (next(fields), next(fields))
+        # Binary files report "-" instead of a count.
+        changes.append(FileChange(paths, int(deleted) if deleted.isdigit() else 0))
+    return changes
 
 
 def test_file_snapshot(

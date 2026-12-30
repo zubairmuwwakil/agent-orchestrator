@@ -115,6 +115,13 @@ def format_run(run: TaskRun) -> str:
         lines.append(
             f"→ quota: {candidate} held back ({verdict.reason}, {verdict.source}; reset {reset})"
         )
+    if run.review is not None and run.review.state == "skipped":
+        lines.append(f"→ review: skipped ({run.review.reason})")
+    elif run.review is not None and run.review.state == "wanted":
+        lines.append(
+            f"→ review: needed (trigger: {run.review.reason}); "
+            "orc can't run one yet, so look at this diff closely"
+        )
     if run.attempts:
         lines.append(f"→ usage: {_usage_summary(run)}")
     lines.append(f"{'✓' if run.verified else '✗'} artifacts: {run.run_dir}")

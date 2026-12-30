@@ -85,6 +85,31 @@ class VerifyConfig(BaseModel):
     build: list[str] = Field(default_factory=list)
 
 
+class ReviewConfig(BaseModel):
+    """When a finished run is risky enough for a second vendor to look at it (SPEC §9)."""
+
+    enabled: bool = False
+    trigger_paths: list[str] = Field(
+        default_factory=lambda: [
+            "**/migrations/**",
+            "**/*.sql",
+            "**/schema.*",
+            ".github/workflows/**",
+            "**/Dockerfile",
+            "**/*.tf",
+            "**/auth*",
+            "**/security*",
+            "**/crypto*",
+            "orc.toml",
+            "**/pyproject.toml",
+            "**/package.json",
+        ]
+    )
+    trigger_on_partial_verify: bool = True
+    # Total across the diff: a large deletion is risky wherever it lands.
+    trigger_deleted_lines: int = Field(default=100, ge=1)
+
+
 class SafetyConfig(BaseModel):
     # Match against paths from `git ls-files`. `tests/**` matches any path under `tests/`.
     test_path_patterns: list[str] = Field(
@@ -139,6 +164,7 @@ class OrcConfig(BaseModel):
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     triage: TriageConfig = Field(default_factory=TriageConfig)
     verify: VerifyConfig = Field(default_factory=VerifyConfig)
+    review: ReviewConfig = Field(default_factory=ReviewConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
 
 
