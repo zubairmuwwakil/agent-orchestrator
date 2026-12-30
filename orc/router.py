@@ -16,6 +16,7 @@ from orc.config import OrcConfig
 from orc.gitops import (
     assert_tests_unchanged,
     base_commit,
+    changed_files,
     create_branch,
     git_diff,
     git_diff_stat,
@@ -23,6 +24,7 @@ from orc.gitops import (
     test_file_snapshot,
 )
 from orc.ledger import Eligibility, Ledger
+from orc.review import ReviewDecision, decide_review
 from orc.verify import VerificationPlan, VerificationResult, detect_commands, run_verification
 
 
@@ -47,6 +49,7 @@ class TaskRun:
     diff: str
     # (candidate, verdict) for every rung the ledger refused before a run was spent.
     blocked: list[tuple[str, Eligibility]] = field(default_factory=list)
+    review: ReviewDecision | None = None
 
     @property
     def verified(self) -> bool:
@@ -125,6 +128,7 @@ def run_task(
     start_lane: str | None = None,
     agent: str | None = None,
     effort: str | None = None,
+    review: bool | None = None,
 ) -> TaskRun:
     """Run coding agent ladder on task in target, verifying and triaging each attempt."""
     from orc.gitops import ensure_safe_target
@@ -307,6 +311,13 @@ def run_task(
             candidate_attempts = 0
 
     task_run = TaskRun(task_id, branch, run_dir, attempts, git_diff(target, base), blocked)
+    task_run.review = decide_review(
+        config.review,
+        changed_files(target, base),
+        verified=task_run.verified,
+        partial=bool(attempts) and attempts[-1].verification.partial,
+        override=review,
+    )
     start_lane = candidate_list[0][0] if candidate_list else ""
     _log_task_run(target, task, task_run, start_lane, time.monotonic() - task_started)
     return task_run
@@ -460,6 +471,10 @@ def _log_task_run(
             for a in task_run.attempts
         ],
         "reviewer": None,
+        # Why there was no reviewer, or the rule that asked for one. Never a changed path.
+        "review_trigger": (
+            f"{task_run.review.state}: {task_run.review.reason}" if task_run.review else None
+        ),
         "findings": {"p0": 0, "p1": 0, "p2": 0, "p3": 0},
         "outcome": "verified" if task_run.verified else "failed",
         "wall_s": round(wall_s, 2),

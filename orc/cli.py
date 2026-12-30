@@ -81,6 +81,13 @@ def main_callback(
     use_reserve: Annotated[
         bool, typer.Option(help="Spend into a pool's reserved headroom.")
     ] = False,
+    review: Annotated[
+        bool | None,
+        typer.Option(
+            "--review/--no-review",
+            help="Check whether the finished diff needs a second vendor's review.",
+        ),
+    ] = None,
     allow_destructive: Annotated[
         bool, typer.Option(help="Allow a task matching the destructive-operation denylist.")
     ] = False,
@@ -120,6 +127,7 @@ def main_callback(
             start_lane=lane,
             agent=agent,
             effort=effort,
+            review=review,
         )
     except (SafetyError, ValueError) as error:
         typer.echo(f"error: {error}", err=True)

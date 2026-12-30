@@ -67,6 +67,12 @@ max_total_attempts = 4
 [triage]
 min_tool_calls = 2
 
+[review]
+# Off until a review can run. `--review` turns the check on for one task. The other
+# settings and their defaults (trigger_paths, trigger_on_partial_verify,
+# trigger_deleted_lines) are in orc/config.py.
+enabled = false
+
 [verify]
 timeout_s = 120
 tests = []
