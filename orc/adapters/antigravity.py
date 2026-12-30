@@ -13,8 +13,10 @@ from orc.adapters.base import (
     AgentRequest,
     AgentResult,
     AgentStatus,
+    ConsultTier,
     QuotaObservation,
     QuotaWindow,
+    json_object,
 )
 from orc.config import AdapterConfig
 
@@ -73,13 +75,19 @@ class AntigravityAdapter(AgentAdapter):
             self._model_slug(req.model, req.effort),
             "--output-format",
             "stream-json",
-            "--mode",
-            "accept-edits",
             "--print-timeout",
             f"{req.timeout_s}s",
             "--add-dir",
             str(req.cwd),
         ]
+        consult_tier: ConsultTier | None = None
+        if req.mode == "consult":
+            command.append("--sandbox")
+            consult_tier = "read-only"
+        else:
+            command.extend(["--mode", "accept-edits"])
+        if req.output_schema is not None:
+            command.extend(["--json-schema", json.dumps(req.output_schema)])
         try:
             completed = subprocess.run(
                 command,
@@ -94,7 +102,15 @@ class AntigravityAdapter(AgentAdapter):
             transcript_path.write_text(
                 _as_text(error.stdout) + _as_text(error.stderr), encoding="utf-8"
             )
-            return AgentResult("timeout", "agy timed out", None, transcript_path, None, [])
+            return AgentResult(
+                "timeout",
+                "agy timed out",
+                None,
+                transcript_path,
+                None,
+                [],
+                consult_tier=consult_tier,
+            )
         except OSError as error:
             transcript_path.write_text(str(error), encoding="utf-8")
             return AgentResult("unavailable", str(error), None, transcript_path, None, [])
@@ -117,6 +133,12 @@ class AntigravityAdapter(AgentAdapter):
             transcript_path=transcript_path,
             tool_call_count=parsed.tool_call_count,
             ran_commands=parsed.ran_commands,
+            consult_tier=consult_tier,
+            structured=(
+                parsed.structured or json_object(parsed.text)
+                if req.output_schema is not None
+                else None
+            ),
         )
 
     def quota_probe(self) -> QuotaObservation | None:
@@ -186,6 +208,7 @@ class ParsedStream:
     ran_commands: list[str]
     tool_call_count: int | None
     usage: dict[str, object] | None
+    structured: dict[str, object] | None
 
 
 def _parse_stream(stdout: str) -> ParsedStream:
@@ -199,6 +222,7 @@ def _parse_stream(stdout: str) -> ParsedStream:
     tool_steps: set[str] = set()
     next_anonymous_step = 0
     usage: dict[str, object] | None = None
+    structured: dict[str, object] | None = None
 
     for line in stdout.splitlines():
         try:
@@ -248,12 +272,16 @@ def _parse_stream(stdout: str) -> ParsedStream:
             reported_usage = result.get("usage")
             if isinstance(reported_usage, dict):
                 usage = dict(reported_usage)
+            payload = result.get("structured_output")
+            if isinstance(payload, dict):
+                structured = payload
 
     return ParsedStream(
         text="\n".join(text_parts).strip(),
         ran_commands=ran_commands,
         tool_call_count=len(tool_steps),
         usage=usage,
+        structured=structured,
     )
 
 

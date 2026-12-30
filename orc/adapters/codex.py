@@ -15,8 +15,10 @@ from orc.adapters.base import (
     AgentRequest,
     AgentResult,
     AgentStatus,
+    ConsultTier,
     QuotaObservation,
     QuotaWindow,
+    json_object,
     window_kind_from_minutes,
 )
 from orc.config import AdapterConfig
@@ -74,8 +76,19 @@ class CodexAdapter(AgentAdapter):
             req.model,
             "-C",
             str(req.cwd),
-            "--approve-for-me",
         ]
+        # The two flags are mutually exclusive: codex rejects the pair before it starts.
+        consult_tier: ConsultTier | None = None
+        if req.mode == "consult":
+            command.extend(["-s", "read-only"])
+            consult_tier = "read-only"
+        else:
+            command.append("--approve-for-me")
+        if req.output_schema is not None:
+            # codex takes a file, not a string. It lives with the run's other artifacts.
+            schema_path = transcript_path.with_name(f"{transcript_path.stem}-schema.json")
+            schema_path.write_text(json.dumps(req.output_schema), encoding="utf-8")
+            command.extend(["--output-schema", str(schema_path.resolve())])
         if req.effort:
             command.extend(["-c", f'model_reasoning_effort="{req.effort}"'])
 
@@ -92,7 +105,15 @@ class CodexAdapter(AgentAdapter):
         except subprocess.TimeoutExpired as error:
             output = _as_text(error.stdout) + _as_text(error.stderr)
             transcript_path.write_text(output, encoding="utf-8")
-            return AgentResult("timeout", "Codex timed out", None, transcript_path, None, [])
+            return AgentResult(
+                "timeout",
+                "Codex timed out",
+                None,
+                transcript_path,
+                None,
+                [],
+                consult_tier=consult_tier,
+            )
         except OSError as error:
             transcript_path.write_text(str(error), encoding="utf-8")
             return AgentResult("unavailable", str(error), None, transcript_path, None, [])
@@ -121,6 +142,10 @@ class CodexAdapter(AgentAdapter):
             tool_call_count=parsed.tool_call_count,
             ran_commands=parsed.ran_commands,
             quota=quota,
+            consult_tier=consult_tier,
+            structured=(
+                json_object(parsed.final_message) if req.output_schema is not None else None
+            ),
         )
 
     def quota_probe(self) -> QuotaObservation | None:
@@ -143,6 +168,8 @@ class ParsedRun:
     tool_call_count: int | None
     usage: dict[str, object] | None
     thread_id: str | None
+    # codex has no structured field: a schema-shaped answer is the last message, on its own.
+    final_message: str | None
 
 
 def _parse_events(stdout: str) -> ParsedRun:
@@ -194,6 +221,7 @@ def _parse_events(stdout: str) -> ParsedRun:
         tool_call_count=len(tool_item_ids) or None,
         usage=usage,
         thread_id=thread_id,
+        final_message=text_parts[-1] if text_parts else None,
     )
 
 
