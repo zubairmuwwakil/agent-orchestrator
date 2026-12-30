@@ -13,9 +13,11 @@ from orc.adapters.base import (
     AgentRequest,
     AgentResult,
     AgentStatus,
+    ConsultTier,
     QuotaObservation,
     QuotaWindow,
     WindowKind,
+    json_object,
 )
 from orc.config import AdapterConfig
 
@@ -63,11 +65,18 @@ class ClaudeCodeAdapter(AgentAdapter):
             "--output-format",
             "stream-json",
             "--verbose",
-            "--permission-mode",
-            "acceptEdits",
             "--setting-sources",
             "project",
         ]
+        consult_tier: ConsultTier | None = None
+        if req.mode == "consult":
+            # --tools covers only built-in tools, so MCP servers are switched off as well.
+            command.extend(["--tools", "", "--strict-mcp-config"])
+            consult_tier = "tools-off"
+        else:
+            command.extend(["--permission-mode", "acceptEdits"])
+        if req.output_schema is not None:
+            command.extend(["--json-schema", json.dumps(req.output_schema)])
         try:
             completed = subprocess.run(
                 command,
@@ -81,7 +90,15 @@ class ClaudeCodeAdapter(AgentAdapter):
         except subprocess.TimeoutExpired as error:
             output = _as_text(error.stdout) + _as_text(error.stderr)
             transcript_path.write_text(output, encoding="utf-8")
-            return AgentResult("timeout", "Claude Code timed out", None, transcript_path, None, [])
+            return AgentResult(
+                "timeout",
+                "Claude Code timed out",
+                None,
+                transcript_path,
+                None,
+                [],
+                consult_tier=consult_tier,
+            )
         except OSError as error:
             transcript_path.write_text(str(error), encoding="utf-8")
             return AgentResult("unavailable", str(error), None, transcript_path, None, [])
@@ -109,6 +126,12 @@ class ClaudeCodeAdapter(AgentAdapter):
             tool_call_count=parsed.tool_call_count,
             ran_commands=parsed.ran_commands,
             quota=quota,
+            consult_tier=consult_tier,
+            structured=(
+                parsed.structured or json_object(parsed.text)
+                if req.output_schema is not None
+                else None
+            ),
         )
 
 
@@ -122,6 +145,7 @@ class ParsedStream:
     usage: dict[str, object] | None
     is_error: bool | None
     rate_limit_info: dict[str, object] | None
+    structured: dict[str, object] | None
 
 
 def _parse_stream(stdout: str) -> ParsedStream:
@@ -133,6 +157,7 @@ def _parse_stream(stdout: str) -> ParsedStream:
     is_error: bool | None = None
     rate_limit_info: dict[str, object] | None = None
     final_text: str | None = None
+    structured: dict[str, object] | None = None
 
     for line in stdout.splitlines():
         stripped = line.strip()
@@ -173,6 +198,9 @@ def _parse_stream(stdout: str) -> ParsedStream:
             result_text = event.get("result")
             if isinstance(result_text, str):
                 final_text = result_text
+            payload = event.get("structured_output")
+            if isinstance(payload, dict):
+                structured = payload
             usage = {
                 key: event[key]
                 for key in ("total_cost_usd", "duration_ms", "duration_api_ms", "num_turns")
@@ -186,6 +214,7 @@ def _parse_stream(stdout: str) -> ParsedStream:
         usage=usage,
         is_error=is_error,
         rate_limit_info=rate_limit_info,
+        structured=structured,
     )
 
 
