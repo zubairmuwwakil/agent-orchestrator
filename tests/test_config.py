@@ -14,6 +14,7 @@ def test_a_repo_outside_this_tree_falls_back_to_the_user_config(
     user_config.parent.mkdir(parents=True)
     user_config.write_text("", encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("ORC_CONFIG", raising=False)
 
     assert find_config(target) == user_config
@@ -34,6 +35,7 @@ def test_the_error_names_both_places_a_config_may_live(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("ORC_CONFIG", raising=False)
     target = tmp_path / "repo"
     target.mkdir()
