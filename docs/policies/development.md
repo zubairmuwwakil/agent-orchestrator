@@ -49,5 +49,5 @@ otherwise choose the simplest option, mark it `# SPEC-GAP:`, and report it.
 - Give rate-limit handling, triage heuristics, and verification-command detection
   dedicated unit tests.
 
-Definition of done: the router's Check command passes and the current milestone's
-acceptance criteria are demonstrably met.
+Definition of done: the checks in [CONTRIBUTING.md](../../CONTRIBUTING.md) pass and the
+current milestone's acceptance criteria are demonstrably met.
